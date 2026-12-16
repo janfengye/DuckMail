@@ -20,7 +20,7 @@ export default function LoginModal({ isOpen, onClose, accountAddress }: LoginMod
   const [address, setAddress] = useState(accountAddress || "")
   const [username, setUsername] = useState("")
   const [selectedDomain, setSelectedDomain] = useState<string>("")
-  const [loginMode, setLoginMode] = useState<"split" | "full">("split")
+  const [loginMode, setLoginMode] = useState<"split" | "full">("full")
   const [password, setPassword] = useState("")
   const [isLoading, setIsLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -42,9 +42,9 @@ export default function LoginModal({ isOpen, onClose, accountAddress }: LoginMod
         setUsername(accountAddress)
         setSelectedDomain("")
       }
-      setLoginMode("split")
+      setLoginMode("full")
     } else {
-      setLoginMode("split")
+      setLoginMode("full")
     }
   }, [isOpen, accountAddress])
 
@@ -214,7 +214,7 @@ export default function LoginModal({ isOpen, onClose, accountAddress }: LoginMod
                   <AlertCircle size={16} className="text-yellow-600 dark:text-yellow-400 mt-0.5 flex-shrink-0" />
                   <div className="text-sm">
                     <p className="font-medium text-yellow-800 dark:text-yellow-200 mb-1">{t("importantNotice")}</p>
-                    <p className="text-yellow-700 dark:text-yellow-300">{t("noPasswordRecovery")}</p>
+                    <p className="text-yellow-700 dark:text-yellow-300">{t("hostedPasswordHint")}</p>
                   </div>
                 </div>
               </CardBody>

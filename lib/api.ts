@@ -1,7 +1,8 @@
+import { rateLimitedFetch as fetch } from "@/lib/rate-limited-fetch"
 import type { Account, Domain, Message, MessageDetail } from "@/types"
 
 // 直接指向 DuckMail API 服务（默认提供商）
-const API_BASE_URL = "https://api.duckmail.sbs"
+const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL || "https://api.duckmail.sbs"
 
 // 获取默认API提供商配置（用于向后兼容）
 function getDefaultProviderConfig() {
@@ -51,10 +52,9 @@ function createHeadersWithApiKey(additionalHeaders: Record<string, string> = {},
     ...additionalHeaders,
   }
 
-  const apiKey = getApiKey()
+  const apiKey = (!providerId || providerId === "duckmail") ? getApiKey() : ""
   if (apiKey && apiKey.trim()) {
     const trimmedApiKey = apiKey.trim()
-    console.log(`🔑 [API] Using API Key for domain/account operation: ${trimmedApiKey.substring(0, 10)}...`)
 
     if (trimmedApiKey.startsWith('Bearer ')) {
       headers["Authorization"] = trimmedApiKey
@@ -80,11 +80,10 @@ function createHeadersWithToken(token: string, additionalHeaders: Record<string,
 }
 
 // 获取当前存储的 API Key
-function getApiKey(): string {
+export function getApiKey(): string {
   if (typeof window === "undefined") return ""
   const apiKey = localStorage.getItem("api-key") || ""
-  console.log(`🔑 [API] getApiKey called, found: ${apiKey ? `${apiKey.substring(0, 10)}...` : 'null'}`)
-  return apiKey
+  return apiKey.trim().replace(/^Bearer\s+/i, "")
 }
 
 // 从邮箱地址推断提供商ID
@@ -102,7 +101,6 @@ function inferProviderFromEmail(email: string): string {
 
     // 检查是否是已知域名
     if (knownDomainPatterns[domain]) {
-      console.log(`📍 [API] Domain ${domain} mapped to provider: ${knownDomainPatterns[domain]}`)
       return knownDomainPatterns[domain]
     }
 
@@ -112,13 +110,11 @@ function inferProviderFromEmail(email: string): string {
       const domains = JSON.parse(cachedDomains)
       const matchedDomain = domains.find((d: any) => d.domain === domain)
       if (matchedDomain && matchedDomain.providerId) {
-        console.log(`📍 [API] Domain ${domain} found in cache, provider: ${matchedDomain.providerId}`)
         return matchedDomain.providerId
       }
     }
 
     // 如果没有找到匹配的域名，返回默认提供商
-    console.log(`⚠️ [API] Domain ${domain} not found, using default provider: duckmail`)
     return "duckmail"
   } catch (error) {
     console.error("Error inferring provider from email:", error)
@@ -136,7 +132,7 @@ function getProviderConfig(providerId: string) {
       {
         id: "duckmail",
         name: "DuckMail",
-        baseUrl: "https://api.duckmail.sbs",
+        baseUrl: API_BASE_URL,
         mercureUrl: "https://mercure.duckmail.sbs/.well-known/mercure",
       },
       {
@@ -165,7 +161,7 @@ function getProviderConfig(providerId: string) {
     return {
       id: "duckmail",
       name: "DuckMail",
-      baseUrl: "https://api.duckmail.sbs",
+      baseUrl: API_BASE_URL,
       mercureUrl: "https://mercure.duckmail.sbs/.well-known/mercure",
     }
   }
@@ -227,8 +223,19 @@ function shouldRetry(status: number): boolean {
   return !noRetryStatuses.includes(status)
 }
 
+interface StoredAccountSnapshot {
+  id: string
+  source?: string
+  loginMethod?: string
+
+  address: string
+  password?: string
+  token?: string
+  providerId: string
+}
+
 // 从localStorage获取当前账户信息
-function getCurrentAccountFromStorage(): { address: string; password: string; token: string; providerId: string } | null {
+function getCurrentAccountFromStorage(): StoredAccountSnapshot | null {
   if (typeof window === "undefined") return null
 
   try {
@@ -237,10 +244,11 @@ function getCurrentAccountFromStorage(): { address: string; password: string; to
 
     const parsed = JSON.parse(authData)
     const currentAccount = parsed.currentAccount
-    if (!currentAccount) return null
+    if (!currentAccount || !currentAccount.address) return null
 
     return {
       address: currentAccount.address,
+      id: currentAccount.id, source:currentAccount.source, loginMethod:currentAccount.loginMethod,
       password: currentAccount.password,
       token: currentAccount.token || parsed.token,
       providerId: currentAccount.providerId || "duckmail"
@@ -251,8 +259,39 @@ function getCurrentAccountFromStorage(): { address: string; password: string; to
   }
 }
 
-// 更新localStorage中的token，并通知auth-context同步更新
-function updateTokenInStorage(newToken: string): void {
+// 从 JWT payload 中解析账户地址（DuckMail / mail.tm 的 token 都带 address 字段）。
+// 解析失败返回 null，调用方需要退回到"比较 token 字符串"的保守策略。
+function getAddressFromToken(token: string): string | null {
+  try {
+    const payload = token.split(".")[1]
+    if (!payload) return null
+    const normalized = payload.replace(/-/g, "+").replace(/_/g, "/")
+    const padded = normalized + "=".repeat((4 - (normalized.length % 4)) % 4)
+    const data = JSON.parse(atob(padded))
+    return typeof data?.address === "string" && data.address ? data.address : null
+  } catch {
+    return null
+  }
+}
+
+// 从请求头中取出 Bearer token
+function getBearerToken(headers: HeadersInit | undefined): string | null {
+  if (!headers) return null
+  const auth = new Headers(headers).get("Authorization")
+  if (!auth || !auth.startsWith("Bearer ")) return null
+  return auth.slice("Bearer ".length)
+}
+
+// 替换请求头中的 Bearer token
+function withBearerToken(options: RequestInit, token: string): RequestInit {
+  const headers = new Headers(options.headers)
+  headers.set("Authorization", `Bearer ${token}`)
+  return { ...options, headers }
+}
+
+// 更新 localStorage 中 *指定账户* 的 token，并通知 auth-context 同步更新。
+// 只有当该账户仍然是当前账户时才更新顶层 token，避免刷新完成时已经切换到其他账户导致串号。
+function updateTokenInStorage(address: string, newToken: string): void {
   if (typeof window === "undefined") return
 
   try {
@@ -260,51 +299,55 @@ function updateTokenInStorage(newToken: string): void {
     if (!authData) return
 
     const parsed = JSON.parse(authData)
-    if (parsed.currentAccount) {
-      parsed.currentAccount.token = newToken
-      // 同时更新accounts数组中对应账户的token
-      if (parsed.accounts && Array.isArray(parsed.accounts)) {
-        parsed.accounts = parsed.accounts.map((acc: any) =>
-          acc.address === parsed.currentAccount.address
-            ? { ...acc, token: newToken }
-            : acc
-        )
-      }
+
+    if (parsed.accounts && Array.isArray(parsed.accounts)) {
+      parsed.accounts = parsed.accounts.map((acc: any) =>
+        acc?.address === address ? { ...acc, token: newToken } : acc
+      )
     }
-    parsed.token = newToken
+
+    if (parsed.currentAccount?.address === address) {
+      parsed.currentAccount.token = newToken
+      parsed.token = newToken
+    }
 
     localStorage.setItem("auth", JSON.stringify(parsed))
-    console.log("🔄 [API] Token refreshed and saved to storage")
 
     // 触发自定义事件，通知auth-context更新React state
-    window.dispatchEvent(new CustomEvent("token-refreshed", { detail: { token: newToken } }))
+    window.dispatchEvent(new CustomEvent("token-refreshed", { detail: { token: newToken, address } }))
   } catch (error) {
     console.error("[API] Failed to update token in storage:", error)
   }
 }
 
-// 全局变量：用于防止并发token刷新
-let refreshTokenPromise: Promise<string | null> | null = null
+// 按账户地址去重的刷新 Promise：同一账户并发 401 只刷新一次，不同账户互不影响
+const refreshTokenPromises = new Map<string, Promise<string | null>>()
 
-// 尝试刷新token（在收到401时调用）- 带竞态保护
-async function tryRefreshToken(): Promise<string | null> {
-  // 如果已经有一个刷新请求在进行中，等待它完成
-  if (refreshTokenPromise) {
-    console.log("⏳ [API] Token refresh already in progress, waiting...")
-    return refreshTokenPromise
+// 尝试刷新 *指定账户* 的 token（在收到401时调用）
+async function tryRefreshToken(account: StoredAccountSnapshot): Promise<string | null> {
+
+  const inflight = refreshTokenPromises.get(account.address)
+  if (inflight) {
+    return inflight
   }
 
-  const account = getCurrentAccountFromStorage()
-  if (!account || !account.password) {
-    console.log("⚠️ [API] Cannot refresh token: no password stored")
+  let password = account.password
+  if (!password && account.loginMethod !== "apiKey") {
+    if (account.source === "microsoft") {
+      const { requestHostedRelogin } = await import("./hosting-session")
+      requestHostedRelogin(account.address)
+    }
     return null
   }
 
-  // 创建刷新Promise并存储，防止并发刷新
-  refreshTokenPromise = (async () => {
+  const promise = (async () => {
     try {
-      console.log("🔄 [API] Attempting to refresh token for:", account.address)
-      const baseUrl = getApiBaseUrlForProvider(account.providerId)
+      if (account.source === "microsoft" && account.loginMethod === "apiKey") {
+        const { exchangeHostedToken } = await import("./hosting-api")
+        const { token } = await exchangeHostedToken(account.address)
+        updateTokenInStorage(account.address, token)
+        return token
+      }
       const headers = {
         ...createBaseHeaders(account.providerId),
         "Content-Type": "application/json",
@@ -313,90 +356,112 @@ async function tryRefreshToken(): Promise<string | null> {
       const res = await fetch(buildProxyUrl('/token'), {
         method: "POST",
         headers,
-        body: JSON.stringify({ address: account.address, password: account.password }),
+        body: JSON.stringify({ address: account.address, password }),
       })
 
       if (!res.ok) {
-        console.log("❌ [API] Token refresh failed:", res.status)
         return null
       }
 
       const data = await res.json()
-      const newToken = data.token
+      const newToken: string | undefined = data?.token
+      if (!newToken) return null
 
-      // 更新存储中的token
-      updateTokenInStorage(newToken)
-
-      console.log("✅ [API] Token refreshed successfully")
+      updateTokenInStorage(account.address, newToken)
       return newToken
     } catch (error) {
+      if ((error as { status?: number })?.status === 429) throw error
       console.error("❌ [API] Token refresh error:", error)
       return null
     } finally {
-      // 刷新完成后清除Promise，允许下次刷新
-      refreshTokenPromise = null
+      refreshTokenPromises.delete(account.address)
     }
   })()
 
-  return refreshTokenPromise
+  refreshTokenPromises.set(account.address, promise)
+  return promise
 }
 
-// 带自动token刷新的fetch函数
+// 带自动token刷新的fetch函数。
+// 只会为"当前账户"的 token 做刷新；其他账户的请求（例如 switchAccount 校验旧 token、
+// 切换账号后仍在飞的旧请求）收到 401 时原样返回，交给调用方处理，避免用 A 的凭据刷新后套到 B 上。
 async function fetchWithTokenRefresh(
   url: string,
   options: RequestInit,
   providerId?: string,
-  retried = false
 ): Promise<Response> {
-  const response = await fetch(url, options)
+  let response = await fetch(url, options)
+  if (response.status !== 401) return response
 
-  // 如果收到401且还没重试过，尝试刷新token
-  if (response.status === 401 && !retried) {
-    console.log("⚠️ [API] Received 401, attempting token refresh...")
-    const newToken = await tryRefreshToken()
+  const failingToken = getBearerToken(options.headers)
+  const current = getCurrentAccountFromStorage()
+  if (!failingToken || !current) return response
 
-    if (newToken) {
-      // 用新token重试请求
-      const newHeaders = {
-        ...Object.fromEntries(new Headers(options.headers as HeadersInit).entries()),
-        Authorization: `Bearer ${newToken}`,
-      }
+  const tokenAddress = getAddressFromToken(failingToken)
+  const belongsToCurrent = tokenAddress
+    ? tokenAddress === current.address
+    : failingToken === current.token
 
-      console.log("🔄 [API] Retrying request with new token...")
-      return fetchWithTokenRefresh(url, { ...options, headers: newHeaders }, providerId, true)
-    }
+  if (!belongsToCurrent) {
+    return response
   }
 
-  return response
+  // 存储中已有更新的 token（例如并发刷新已完成），先直接复用
+  if (current.token && current.token !== failingToken) {
+    response = await fetch(url, withBearerToken(options, current.token))
+    if (response.status !== 401) return response
+  }
+
+  const newToken = await tryRefreshToken(current)
+  if (!newToken) return response
+
+  return fetch(url, withBearerToken(options, newToken))
 }
 
-// 重试函数，改进错误处理
-async function retryFetch(fn: () => Promise<any>, retries = 3, delay = 1000): Promise<any> {
+// 重试函数：仅对网络错误 / 5xx 做一次短间隔重试，避免失败请求拖很久
+async function retryFetch<T>(fn: () => Promise<T>, retries = 1, delay = 500): Promise<T> {
   try {
-    const response = await fn()
-    return response
+    return await fn()
   } catch (error: any) {
+    if (error?.name === "AbortError") throw error
     // 如果错误包含状态码信息，检查是否应该重试
-    if (error.message && typeof error.message === 'string') {
-      // 从错误消息中提取状态码
+    if (error?.message && typeof error.message === 'string') {
       const statusMatch = error.message.match(/HTTP (\d+)/)
       if (statusMatch) {
         const status = parseInt(statusMatch[1])
         if (!shouldRetry(status)) {
-          console.log(`Status ${status} should not be retried, throwing error immediately`)
           throw error
         }
       }
     }
 
-    // 对于其他错误，如果还有重试次数，则重试
     if (retries > 0) {
-      console.log(`Retrying... ${retries} attempts left`)
       await new Promise((resolve) => setTimeout(resolve, delay))
-      return retryFetch(fn, retries - 1, delay * 2)
+      return retryFetch(fn, retries - 1, delay)
     }
     throw error
   }
+}
+
+// 统一的“需要 JWT 认证”的请求入口：自动带上提供商头 / token，401 自动刷新（仅当前账户），失败抛出带状态码的错误
+async function authorizedRequest(
+  endpoint: string,
+  token: string,
+  providerId?: string,
+  init: RequestInit = {},
+  extraHeaders: Record<string, string> = {},
+): Promise<Response> {
+  return retryFetch(async () => {
+    const headers = createHeadersWithToken(token, extraHeaders, providerId)
+    const res = await fetchWithTokenRefresh(buildProxyUrl(endpoint), { ...init, headers }, providerId)
+
+    if (!res.ok) {
+      const error = await res.json().catch(() => ({}))
+      throw new Error(getErrorMessage(res.status, error))
+    }
+
+    return res
+  })
 }
 
 // 获取单个提供商的域名（需要 API Key 来获取私有域名）
@@ -406,12 +471,10 @@ export async function fetchDomainsFromProvider(providerId: string): Promise<Doma
     // 使用 API Key 认证，以便获取用户私有域名
     const headers = createHeadersWithApiKey({ "Cache-Control": "no-cache" }, providerId)
 
-    console.log(`📤 [API] fetchDomainsFromProvider baseUrl=${baseUrl}`)
 
     const response = await retryFetch(async () => {
       const res = await fetch(buildProxyUrl('/domains'), { headers })
 
-      console.log(`📥 [API] Response status: ${res.status}`)
 
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}: ${res.statusText}`)
@@ -431,16 +494,13 @@ export async function fetchDomainsFromProvider(providerId: string): Promise<Doma
         availableDomains = data["hydra:member"].filter((domain: any) => {
           // 必须已验证才能使用
           if (!domain.isVerified) {
-            console.log(`🚫 [API] [DuckMail] Filtering out unverified domain: ${domain.domain}`)
             return false
           }
 
-          console.log(`✅ [API] [DuckMail] Including available domain: ${domain.domain} (verified: ${domain.isVerified})`)
           return true
         })
       } else {
         // 其他提供商：不进行过滤，直接使用所有域名
-        console.log(`✅ [API] [${providerId}] Using all domains without filtering (${availableDomains.length} domains)`)
       }
 
       // 为每个域名添加提供商信息
@@ -516,7 +576,6 @@ export async function createAccount(address: string, password: string, providerI
   }
 
   const baseUrl = getApiBaseUrlForProvider(providerId)
-  console.log(`🔧 [API] Creating account ${address} with provider: ${providerId}`)
 
   // 使用 API Key 认证，以便在私有域名下创建账户
   const headers = createHeadersWithApiKey({ "Content-Type": "application/json" }, providerId)
@@ -575,62 +634,31 @@ export async function getMercureToken(token: string, providerId?: string): Promi
 
 // 获取账户信息（只需要 JWT Token）- 带自动token刷新
 export async function getAccount(token: string, providerId?: string): Promise<Account> {
-  const baseUrl = getApiBaseUrlForProvider(providerId)
-  let currentToken = token
-
-  const response = await retryFetch(async () => {
-    const headers = createHeadersWithToken(currentToken, {}, providerId)
-    const res = await fetchWithTokenRefresh(buildProxyUrl('/me'), { headers }, providerId)
-
-    if (!res.ok) {
-      if (res.status === 401) {
-        const account = getCurrentAccountFromStorage()
-        if (account && account.token && account.token !== currentToken) {
-          currentToken = account.token
-          const retryHeaders = createHeadersWithToken(currentToken, {}, providerId)
-          const retryRes = await fetch(buildProxyUrl('/me'), { headers: retryHeaders })
-          if (retryRes.ok) return retryRes
-        }
-      }
-      const error = await res.json().catch(() => ({}))
-      throw new Error(getErrorMessage(res.status, error))
-    }
-
-    return res
-  })
-
+  const response = await authorizedRequest('/me', token, providerId)
   return response.json()
 }
 
 // 获取消息列表（只需要 JWT Token）- 带自动token刷新
+// 开发环境 mock 收件箱：本地打开 ?mock=1 开启、?mock=0 关闭，在当前标签页内保持。
+// 判断里带上 NODE_ENV，生产构建会把 mock 分支和 lib/mock-mail 一起裁掉。
+const MOCK_MAIL_KEY = "duckmail-mock-mail"
+function isMockMailEnabled(): boolean {
+  if (process.env.NODE_ENV === "production" || typeof window === "undefined") return false
+  try {
+    const flag = new URLSearchParams(window.location.search).get("mock")
+    if (flag === "1") sessionStorage.setItem(MOCK_MAIL_KEY, "1")
+    else if (flag === "0") sessionStorage.removeItem(MOCK_MAIL_KEY)
+    return sessionStorage.getItem(MOCK_MAIL_KEY) === "1"
+  } catch {
+    return false
+  }
+}
+
 export async function getMessages(token: string, page = 1, providerId?: string): Promise<{ messages: Message[]; total: number; hasMore: boolean }> {
-  const baseUrl = getApiBaseUrlForProvider(providerId)
-  let currentToken = token
-
-  const response = await retryFetch(async () => {
-    const headers = createHeadersWithToken(currentToken, {}, providerId)
-    const res = await fetchWithTokenRefresh(buildProxyUrl(`/messages?page=${page}`), { headers }, providerId)
-
-    if (!res.ok) {
-      // 如果刷新后仍然失败，检查是否需要更新token
-      if (res.status === 401) {
-        // 尝试从storage获取最新token（可能已被刷新）
-        const account = getCurrentAccountFromStorage()
-        if (account && account.token && account.token !== currentToken) {
-          currentToken = account.token
-          // 用新token重试一次
-          const retryHeaders = createHeadersWithToken(currentToken, {}, providerId)
-          const retryRes = await fetch(buildProxyUrl(`/messages?page=${page}`), { headers: retryHeaders })
-          if (retryRes.ok) return retryRes
-        }
-      }
-      const error = await res.json().catch(() => ({}))
-      console.log(`❌ [API] getMessages failed - Status: ${res.status}`)
-      throw new Error(getErrorMessage(res.status, error))
-    }
-
-    return res
-  })
+  if (process.env.NODE_ENV !== "production" && isMockMailEnabled()) {
+    return (await import("@/lib/mock-mail")).mockGetMessages()
+  }
+  const response = await authorizedRequest(`/messages?page=${page}`, token, providerId)
 
   const data = await response.json()
   const messages = data["hydra:member"] || []
@@ -648,130 +676,54 @@ export async function getMessages(token: string, page = 1, providerId?: string):
 
 // 获取单条消息详情（只需要 JWT Token）- 带自动token刷新
 export async function getMessage(token: string, id: string, providerId?: string): Promise<MessageDetail> {
-  const baseUrl = getApiBaseUrlForProvider(providerId)
-  let currentToken = token
-
-  const response = await retryFetch(async () => {
-    const headers = createHeadersWithToken(currentToken, {}, providerId)
-    const res = await fetchWithTokenRefresh(buildProxyUrl(`/messages/${id}`), { headers }, providerId)
-
-    if (!res.ok) {
-      if (res.status === 401) {
-        const account = getCurrentAccountFromStorage()
-        if (account && account.token && account.token !== currentToken) {
-          currentToken = account.token
-          const retryHeaders = createHeadersWithToken(currentToken, {}, providerId)
-          const retryRes = await fetch(buildProxyUrl(`/messages/${id}`), { headers: retryHeaders })
-          if (retryRes.ok) return retryRes
-        }
-      }
-      const error = await res.json().catch(() => ({}))
-      throw new Error(getErrorMessage(res.status, error))
-    }
-
-    return res
-  })
-
+  if (process.env.NODE_ENV !== "production" && isMockMailEnabled()) {
+    return (await import("@/lib/mock-mail")).mockGetMessage(id)
+  }
+  const response = await authorizedRequest(`/messages/${id}`, token, providerId)
   return response.json()
 }
 
 // 标记消息为已读（只需要 JWT Token）- 带自动token刷新
 export async function markMessageAsRead(token: string, id: string, providerId?: string): Promise<{ seen: boolean }> {
-  const baseUrl = getApiBaseUrlForProvider(providerId)
-  let currentToken = token
+  if (process.env.NODE_ENV !== "production" && isMockMailEnabled()) {
+    return (await import("@/lib/mock-mail")).mockMarkSeen(id)
+  }
+  const response = await authorizedRequest(
+    `/messages/${id}`,
+    token,
+    providerId,
+    { method: "PATCH", body: JSON.stringify({ seen: true }) },
+    { "Content-Type": "application/merge-patch+json" },
+  )
 
-  const response = await retryFetch(async () => {
-    const headers = createHeadersWithToken(currentToken, { "Content-Type": "application/merge-patch+json" }, providerId)
-    const res = await fetchWithTokenRefresh(buildProxyUrl(`/messages/${id}`), {
-      method: "PATCH",
-      headers,
-      body: JSON.stringify({ seen: true }),
-    }, providerId)
-
-    if (!res.ok) {
-      if (res.status === 401) {
-        const account = getCurrentAccountFromStorage()
-        if (account && account.token && account.token !== currentToken) {
-          currentToken = account.token
-          const retryHeaders = createHeadersWithToken(currentToken, { "Content-Type": "application/merge-patch+json" }, providerId)
-          const retryRes = await fetch(buildProxyUrl(`/messages/${id}`), { method: "PATCH", headers: retryHeaders, body: JSON.stringify({ seen: true }) })
-          if (retryRes.ok) {
-            if (retryRes.headers.get("content-type")?.includes("application/json")) {
-              return retryRes.json()
-            }
-            return { seen: true }
-          }
-        }
-      }
-      const error = await res.json().catch(() => ({}))
-      throw new Error(getErrorMessage(res.status, error))
-    }
-
-    if (res.headers.get("content-type")?.includes("application/json")) {
-      return res.json()
-    }
-    return { seen: true }
-  })
-
-  return response
+  if (response.headers.get("content-type")?.includes("application/json")) {
+    return response.json()
+  }
+  return { seen: true }
 }
 
 // 删除消息（只需要 JWT Token）- 带自动token刷新
 export async function deleteMessage(token: string, id: string, providerId?: string): Promise<void> {
-  const baseUrl = getApiBaseUrlForProvider(providerId)
-  let currentToken = token
-
-  await retryFetch(async () => {
-    const headers = createHeadersWithToken(currentToken, {}, providerId)
-    const res = await fetchWithTokenRefresh(buildProxyUrl(`/messages/${id}`), {
-      method: "DELETE",
-      headers,
-    }, providerId)
-
-    if (!res.ok) {
-      if (res.status === 401) {
-        const account = getCurrentAccountFromStorage()
-        if (account && account.token && account.token !== currentToken) {
-          currentToken = account.token
-          const retryHeaders = createHeadersWithToken(currentToken, {}, providerId)
-          const retryRes = await fetch(buildProxyUrl(`/messages/${id}`), { method: "DELETE", headers: retryHeaders })
-          if (retryRes.ok) return retryRes
-        }
-      }
-      const error = await res.json().catch(() => ({}))
-      throw new Error(getErrorMessage(res.status, error))
-    }
-
-    return res
-  })
+  if (process.env.NODE_ENV !== "production" && isMockMailEnabled()) {
+    return (await import("@/lib/mock-mail")).mockDelete(id)
+  }
+  await authorizedRequest(`/messages/${id}`, token, providerId, { method: "DELETE" })
 }
 
 // 删除账户（只需要 JWT Token）- 带自动token刷新
 export async function deleteAccount(token: string, id: string, providerId?: string): Promise<void> {
-  const baseUrl = getApiBaseUrlForProvider(providerId)
-  let currentToken = token
+  await authorizedRequest(`/accounts/${id}`, token, providerId, { method: "DELETE" })
+}
 
-  await retryFetch(async () => {
-    const headers = createHeadersWithToken(currentToken, {}, providerId)
-    const res = await fetchWithTokenRefresh(buildProxyUrl(`/accounts/${id}`), {
-      method: "DELETE",
-      headers,
-    }, providerId)
-
-    if (!res.ok) {
-      if (res.status === 401) {
-        const account = getCurrentAccountFromStorage()
-        if (account && account.token && account.token !== currentToken) {
-          currentToken = account.token
-          const retryHeaders = createHeadersWithToken(currentToken, {}, providerId)
-          const retryRes = await fetch(buildProxyUrl(`/accounts/${id}`), { method: "DELETE", headers: retryHeaders })
-          if (retryRes.ok) return retryRes
-        }
-      }
-      const error = await res.json().catch(() => ({}))
-      throw new Error(getErrorMessage(res.status, error))
-    }
-
-    return res
-  })
+export async function getHostedMessagePage(token:string,page=1,filters:Record<string,string>={}) {
+  const query=new URLSearchParams({page:String(page),...Object.fromEntries(Object.entries(filters).filter(([,v])=>v))})
+  const res=await authorizedRequest(`/messages?${query}`,token,"duckmail")
+  const data=await res.json()
+  return {messages:(data["hydra:member"]||[]) as Message[],total:data["hydra:totalItems"]||0,sync:data.sync as import("@/types").HostingStatus}
+}
+export async function syncHostedAccount(token:string,id:string){await authorizedRequest(`/accounts/${encodeURIComponent(id)}/sync`,token,"duckmail",{method:"POST"})}
+export async function downloadHostedFile(token:string,url:string,filename:string){
+  if(!/^\/messages\/[^/]+\/(source|attachments\/[^/]+)$/.test(url))throw new Error("无效下载路径")
+  const response=await authorizedRequest(url,token,"duckmail")
+  const blob=await response.blob();const local=URL.createObjectURL(blob);const a=document.createElement("a");a.href=local;a.download=filename;a.click();setTimeout(()=>URL.revokeObjectURL(local),1000)
 }
